@@ -1,0 +1,29 @@
+// A small shop: tables, orders that count as a whole, and a report. Put DATABASE_URL into .env, then: kolay run shop.kly
+import mysql
+
+struct Product { id: int, name: str, price: str, stock: int }
+
+fn order(db: mysql.Db, product: int, count: int) -> void! {
+    db.transaction(t => {
+        let p: Product = t.one("select * from products where id = {product} for update")?
+        if p.stock < count { fail "only {p.stock} of '{p.name}' are left" }
+        t.run("update products set stock = stock - {count} where id = {product}")?
+        t.run("insert into orders (product, count, price) values ({product}, {count}, {p.price})")?
+    })?
+}
+
+let db = mysql.open()?
+db.migrate([
+    "create table products (id int auto_increment primary key, name varchar(100) not null, price decimal(10, 2) not null, stock int not null)",
+    "create table orders (id int auto_increment primary key, product int not null, count int not null, price decimal(10, 2) not null, at timestamp default current_timestamp)",
+], name: "shop")?
+
+let tea = db.insert("products", ["name": "Tea", "price": "3.10", "stock": "5"])?
+order(db, tea, 3)?
+match order(db, tea, 3) {
+    ok(_) => print("ordered")
+    err(e) => print(e)                               // -> only 2 of 'Tea' are left
+}
+// decimal is exact, so it is read as text
+let total: str = db.one("select sum(count * price) from orders where product = {tea}")?
+print("sold for {total}")                            // -> sold for 9.30

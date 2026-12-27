@@ -1,0 +1,57 @@
+// Where the database is and how it is reached, read from an address such as mysql://ada:password@db.example.com/shop
+pub struct Address {
+    host: str
+    port: int
+    user: str
+    database: str
+    /// A function, so that printing it does not show the password
+    password: fn() -> str
+    /// Encrypt the connection and check who the server is?
+    tls: bool
+    /// Was encryption switched off in the address?
+    open: bool
+    /// Certificates to trust in place of the usual ones, as PEM text
+    trust: str
+    /// The file through which a database on this computer is reached (Linux and Mac), or ""
+    file: str
+
+    /// Can the password be sent as it is?
+    fn is_safe(self) -> bool => self.tls || self.file != ""
+    /// Can nobody be between this program and the server, or did the user say so?
+    fn is_near(self) -> bool => self.open || is_local(self.host)
+}
+fn is_local(host: str) -> bool => host == "localhost" || host == "127.0.0.1" || host == "::1"
+
+/// Names that other tools add to the address. They mean nothing here.
+const SKIPPED = ["charset", "sslaccept", "connection_limit", "pool_timeout", "serverversion", "allowpublickeyretrieval", "usessl", "servertimezone", "timezone"]
+
+/// The errors never repeat the address, because the password is in it.
+pub fn parse(text: str, trust: str) -> Address! {
+    let given = text.trim()
+    if !given.starts_with("mysql://") && !given.starts_with("mariadb://") { fail "mysql: the address has to look like mysql://user:password@host/database" }
+    // Without a host the database is on this computer.
+    let full = given.replace_first("@/", "@localhost/").replace_first("@:", "@localhost:").replace_first(":///", "://localhost/")
+    let u = url.parse(full) or fail "mysql: the address cannot be read. If the password has characters such as @ : / ? # or %, write it with url.encode(password)"
+    let mut mode = ""
+    let mut file = ""
+    for name, value in u.query {
+        match name.to_lower() {
+            "ssl-mode" | "sslmode" | "ssl_mode" => mode = value.to_lower()
+            "ssl" => mode = if ["false", "0"].contains(value.to_lower()) { "disabled" } else { "required" }
+            "socket" => file = value
+            "ssl-ca" | "sslcert" | "ssl_ca" => fail "mysql: give the certificate itself instead of {name}: mysql.open(url, trust: fs.read(\"ca.pem\")?)"
+            n if SKIPPED.contains(n) => {}
+            _ => fail "mysql: the address has the unknown setting '{name}'"
+        }
+    }
+    let host = if u.host == "" { "localhost" } else { u.host.strip("[]") }
+    let tls = match mode {
+        "disabled" | "disable" => false
+        "required" | "require" | "verify_ca" | "verify-ca" | "verify_identity" | "verify-full" => true
+        "" | "preferred" | "prefer" => !is_local(host) || trust != ""
+        _ => fail "mysql: ssl-mode can be disabled or required"
+    }
+    let password = u.password
+    let secret: fn() -> str = () => password
+    return Address(host: host, port: u.port or 3306, user: if u.user == "" { "root" } else { u.user }, database: url.decode(u.path.remove_prefix("/")) or "", password: secret, tls: tls && file == "", open: mode.starts_with("disable"), trust: trust, file: file)
+}

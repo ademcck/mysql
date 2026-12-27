@@ -1,0 +1,393 @@
+// Needs a server made with server.sh, which prints the settings to use. Then: kolay test main.kly
+import mysql
+
+const PASSWORD = "p@ss: %/ü"
+
+fn folder() -> str => env.get("MYSQL_TEST") or stop("start a server with server.sh first")
+fn port() -> str => env.get("MYSQL_PORT") or "3390"
+fn address(user: str = "tester", password: str = PASSWORD, host: str = "127.0.0.1", end: str = "") -> str => "mysql://{user}:{url.encode(password)}@{host}:{port()}/tests{end}"
+fn open(size: int = 10, timeout: float = 30.0, wait: float = 10.0) -> mysql.Db => mysql.open(address(), size: size, timeout: timeout, wait: wait) or stop("the test server cannot be reached")
+/// A table of its own for each test, because they may run at the same time
+fn fresh(db: mysql.Db, name: str, columns: str) {
+    match db.script("drop table if exists {name}; create table {name} ({columns})") {
+        ok(_) => {}
+        err(e) => stop("{e}")
+    }
+}
+fn trouble<T>(r: T!) -> str => match r { ok(v) => "", err(e) => "{e}" }
+fn stopped(r: void!) -> str => match r { ok(_) => "", err(e) => "{e}" }
+fn is_maria(db: mysql.Db) -> bool! {
+    let v: str = db.one("select version()")?
+    return v.contains("MariaDB")
+}
+
+struct User { id: int, name: str, age: int?, city: str = "nowhere" }
+enum Color { red, blue }
+struct Point { x: int, y: float }
+
+test "rows and values" {
+    let db = open()
+    fresh(db, "users", "id int auto_increment primary key, name text not null, age int, city text")
+    assert(db.insert("users", ["name": "Ada"])? == 1)
+    assert(db.insert("users", User(id: 7, name: "Bob", age: 41, city: "Paris"))? == 7)
+    let all: List<User> = db.query("select * from users order by id")?
+    assert(all.len() == 2 && all[0].age == none && all[0].city == "nowhere" && all[1].age == 41)
+    let limit = 18
+    let older: List<User> = db.query("select * from users where age >= {limit}")?
+    assert(older.len() == 1)
+    let nobody: User? = db.one("select * from users where id = {99}")?
+    assert(nobody == none)
+    let missing: User! = db.one("select * from users where id = {99}")
+    assert(trouble(missing) == "mysql: no row was found")
+    let pairs: List<(int, str)> = db.query("select id, name from users order by id limit {5}")?
+    assert(pairs[1].1 == "Bob")
+    let count: int = db.one("select count(*) from users")?
+    assert(count == 2)
+    let sum: int = db.one("select sum(id) from users")?
+    assert(sum == 8)
+    let none_sum: int? = db.one("select sum(id) from users where false")?
+    assert(none_sum == none)
+    let map: Map<str, json.Value> = db.one("select id, name, age from users where id = 1")?
+    assert(json.stringify(map) == r"""{"id":1,"name":"Ada","age":null}""")
+    assert(db.run("update users set age = {1}")? == 2)
+    // Rows that were found count, even if they had this value already.
+    assert(db.run("update users set age = {1}")? == 2)
+    let nothing: int? = none
+    assert(db.run("update users set age = {nothing} where id = {7}")? == 1)
+    assert(db.run("delete from users where age is null")? == 1)
+    assert(db.tables()?.contains("users"))
+    let empty: Map<str, int> = [:]
+    fresh(db, "counter", "id int auto_increment primary key, n int")
+    assert(db.insert("counter", empty)? == 1 && db.insert("tests.counter", ["n": 5])? == 2)
+    let raw: List<int> = db.raw("select id from counter order by 1")?
+    assert(raw == [1, 2])
+}
+
+test "values never become a part of the query" {
+    let db = open()
+    fresh(db, "safe", "id int auto_increment primary key, t text character set utf8mb4 collate utf8mb4_bin")
+    let nasty = ["'; drop table safe; --", "\\'; drop table safe; --", "?", "\{x}", "\"", "''", "\\", "a\nb", "%", "null", "NULL", "[1]", "true", "5", "", "😀ü", "/*", "x41", "\\x41", "\{\"year\":1}", "`", "a\0b"]
+    for t in nasty {
+        db.run("insert into safe (t) values ({t})")?
+        let back: str = db.one("select t from safe where t = {t}")?
+        assert(back == t)
+        db.insert("safe", ["t": t])?
+        let both: int = db.one("select count(*) from safe where t = {t}")?
+        assert(both == 2)
+        db.run("delete from safe")?
+        // The names of tables and columns are quoted too.
+        assert(trouble(db.insert(t, ["t": 1])) != "")
+        assert(trouble(db.insert("safe", [t: "1"])) != "")
+    }
+    assert(db.tables()?.contains("safe"))
+    let marks: List<str> = db.query("select '?' where {1} = 1")?
+    assert(marks == ["?"])
+    let inside: List<int>! = db.query("select 1 -- {5}")
+    assert(trouble(inside).contains("the query has 1 values"))
+    assert(trouble(db.run("select 1; drop table safe")) != "")
+}
+
+test "exact numbers are never rounded" {
+    let db = open()
+    fresh(db, "money", "id int, price decimal(20, 4), big bigint unsigned, f float, d double, y tinyint, b bit(9)")
+    db.run("insert into money values (1, {"1234567890123456.7891"}, {"18446744073709551615"}, {0.1}, {0.1}, {-128}, {257}), (2, 5, {9223372036854775807}, {1e-20}, {1.5e-300}, 1, 1)")?
+    let price: str = db.one("select price from money where id = 1")?
+    assert(price == "1234567890123456.7891")
+    let bad: float! = db.one("select price from money where id = 1")
+    assert(trouble(bad).contains("exact number"))
+    let cut: int! = db.one("select price from money where id = 1")
+    assert(trouble(cut).contains("not a whole number"))
+    let whole: int = db.one("select price from money where id = 2")?
+    assert(whole == 5)
+    let asked: float = db.one("select price + 0e0 from money where id = 2")?
+    assert(asked == 5.0)
+    let large: List<str> = db.query("select big from money order by id")?
+    assert(large == ["18446744073709551615", "9223372036854775807"])
+    let too_large: int! = db.one("select big from money where id = 1")
+    assert(trouble(too_large).contains("too large"))
+    let fits: int = db.one("select big from money where id = 2")?
+    assert(fits == 9223372036854775807)
+    let short: List<float> = db.query("select f from money order by id")?
+    assert(short == [0.1, 1e-20])
+    let long: List<float> = db.query("select d from money order by id")?
+    assert(long == [0.1, 1.5e-300])
+    let rest: List<(int, int)> = db.query("select y, b from money order by id")?
+    assert(rest == [(-128, 257), (1, 1)])
+    let wrong: bool! = db.one("select y from money where id = 1")
+    assert(trouble(wrong).contains("neither true nor false"))
+    let yes: bool = db.one("select b from money where id = 2")?
+    assert(yes)
+    // What does not fit is refused and not cut off.
+    fresh(db, "narrow", "t varchar(3), n tinyint")
+    assert(mysql.code(trouble(db.insert("narrow", ["t": "long"]))) == 1406)
+    assert(mysql.code(trouble(db.insert("narrow", ["n": 300]))) == 1264)
+}
+
+test "dates" {
+    let db = open()
+    fresh(db, "days", "id int, d date, t datetime(6), z timestamp(6) null")
+    let when = date.new(2026, 7, 1, 1, 30, 5, zone: "Europe/Istanbul")?
+    struct_days(db, when)?
+    let (d, t, z) = days(db)?
+    assert(d.format("%Y-%m-%d") == "2026-07-01")
+    assert(t.is_same(when) && z.is_same(when))
+    let text: (str, str) = db.one("select d, t from days")?
+    assert(text == ("2026-07-01", "2026-06-30 22:30:05"))
+    let found: int = db.one("select count(*) from days where z = {when} and z > {when.add(seconds: -1)} and t = {when}")?
+    assert(found == 1)
+    let midnight = when.start_of("day")
+    let unclear: int! = db.one("select count(*) from days where d = {midnight}")
+    assert(trouble(unclear).contains("2026-07-01 in Europe/Istanbul can mean the day or the moment"))
+    let clear: int = db.one("select count(*) from days where d = {midnight.format("%Y-%m-%d")} and t > {midnight.to_zone("UTC")?}")?
+    assert(clear == 1)
+    struct_days(db, midnight)?
+    let (d2, t2, z2) = days(db)?
+    assert(d2.day == 1 && t2.is_same(midnight) && z2.is_same(midnight))
+    let fine: date.Date = db.one("select cast({"2026-01-02 03:04:05.123456"} as datetime(6))")?
+    assert(fine.nanosecond == 123456000 && fine.hour == 3)
+    let empty: date.Date? = db.one("select d from days union select null order by 1 limit 1")?
+    assert(empty == none)
+    let times: (str, str) = db.one("select cast({"-30:05:06"} as time), cast('01:02:03.5' as time(3))")?
+    assert(times == ("-30:05:06", "01:02:03.500000"))
+}
+struct Day { id: int, d: date.Date, t: date.Date, z: date.Date }
+fn struct_days(db: mysql.Db, when: date.Date) -> void! {
+    db.run("delete from days")?
+    db.insert("days", Day(id: 1, d: when, t: when, z: when))?
+}
+fn days(db: mysql.Db) -> (date.Date, date.Date, date.Date)! => db.one("select d, t, z from days")?
+
+struct Everything { b: bool, small: int, f: float, data: List<byte>, j: Point, points: List<Point>, free: json.Value, texts: List<str?>, mood: Color, year: int, letters: str }
+test "every kind of column" {
+    let db = open()
+    fresh(db, "kinds", "b bool, small smallint, f double, data longblob, j json, points json, free json, texts text, mood enum('red', 'blue'), year year, letters char(5)")
+    let e = Everything(b: true, small: -3, f: 1e300, data: [0, 1, 255, 92, 120].map(n => byte(n)), j: Point(x: 1, y: 2.5), points: [Point(x: 1, y: 2.5)], free: json.value("just \"text\""), texts: ["a,b", none, "", "q\"\\\{}"], mood: Color.blue, year: 2026, letters: "ab")
+    db.insert("kinds", e)?
+    let back: Everything = db.one("select b, small, f, data, j, points, free, texts, mood, year, letters from kinds")?
+    assert(json.stringify(back.data) == json.stringify(e.data) && back.points[0].y == 2.5 && back.texts == e.texts && back.mood == e.mood && back.year == 2026 && back.letters == "ab" && back.f == 1e300)
+    db.run("update kinds set data = {e.data}, j = {e.j}")?
+    let data: List<byte> = db.one("select data from kinds")?
+    assert(data == e.data)
+    let as_text: str! = db.one("select data from kinds")
+    assert(trouble(as_text).contains("not a text"))
+    let hex: str = db.one("select hex(data) from kinds")?
+    assert(hex == "0001FF5C78")
+    // More than fits into one piece of 16 MB
+    let big = "ü".repeat(9000000)
+    db.run("set global max_allowed_packet = 67108864")?
+    let wide = open(size: 1)
+    wide.run("update kinds set data = {big.to_bytes()}")?
+    let size: int = wide.one("select length(data) from kinds")?
+    assert(size == 18000000)
+    let all: List<byte> = wide.one("select data from kinds")?
+    assert(all.len() == 18000000 && all.to_text()? == big)
+}
+
+test "errors" {
+    let db = open()
+    fresh(db, "once", "name varchar(20) primary key, secret text")
+    db.run("insert into once values ({"a"}, {"hidden-1"})")?
+    let twice = trouble(db.run("insert into once values ({"a"}, {"hidden-2"})"))
+    assert(mysql.code(twice) == 1062 && !twice.contains("hidden"))
+    assert(mysql.code(trouble(db.run("update once sett name = 'x'"))) == 1064)
+    assert(mysql.code("other") == 0)
+    let columns: List<int>! = db.query("select 1, 2")
+    assert(trouble(columns).contains("2 columns"))
+    let count: List<(int, int)>! = db.query("select 1")
+    assert(trouble(count).contains("1 columns, but 2"))
+    assert(trouble(db.run("load data local infile '/etc/passwd' into table once")) != "")
+    db.run("lock tables once write")?
+    db.run("unlock tables")?
+    // A procedure gives several answers, the first rows count.
+    db.script("drop procedure if exists two")?
+    db.run("create procedure two() begin select 5; select 'x', 'y'; end")?
+    let five: int = db.one("call two()")?
+    assert(five == 5)
+    let fine: int = db.one("select 1")?
+    assert(fine == 1)
+}
+
+test "a table that changes while its queries are remembered" {
+    let db = open(size: 1)
+    fresh(db, "moving", "a int")
+    let one = 1
+    db.run("insert into moving values ({one})")?
+    let before: List<Map<str, str>> = db.query("select * from moving where a = {one}")?
+    db.script("alter table moving modify a varchar(9), add b int default 3")?
+    let after: List<Map<str, str>> = db.query("select * from moving where a = {one}")?
+    assert(before == [["a": "1"]] && after == [["a": "1", "b": "3"]])
+    for i in 0..450 {
+        let n: List<int> = db.raw("select {i}")?
+        assert(n == [i])
+    }
+    let all: (str, str) = db.one("show global status like 'Prepared_stmt_count'")?
+    assert(all.1.to_int()? < 2000)
+}
+
+test "transactions" {
+    let db = open(size: 3)
+    fresh(db, "accounts", "id int primary key, amount int, check (amount >= 0)")
+    db.transaction(t => {
+        t.insert("accounts", (["id": 1, "amount": 10]))?
+        t.insert("accounts", (["id": 2, "amount": 0]))?
+    })?
+    let failed = db.transaction(t => {
+        t.run("update accounts set amount = amount + 50 where id = 2")?
+        t.run("update accounts set amount = amount - 50 where id = 1")?
+    })
+    assert([3819, 4025].contains(mysql.code(stopped(failed))))
+    let own = db.transaction(t => {
+        t.run("delete from accounts")?
+        fail "changed my mind"
+    })
+    assert(stopped(own) == "changed my mind")
+    let amounts: List<int> = db.query("select amount from accounts order by id")?
+    assert(amounts == [10, 0])
+    let ended = db.transaction(t => {
+        t.run("update accounts set amount = 11 where id = 1")?
+        t.run("create table if not exists surprise (a int)")?
+    })
+    assert(stopped(ended).contains("has ended it"))
+    let mut seen = 0
+    db.transaction(t => {
+        seen = t.one("select amount from accounts where id = 1")?
+    })?
+    assert(seen == 11)
+    assert(trouble(db.run("start transaction")).contains("db.transaction"))
+    assert(stopped(db.script("begin; delete from accounts")).contains("db.transaction"))
+    for i in 0..5 {
+        let n: int = db.one("select count(*) from accounts")?
+        assert(n == 2)
+    }
+}
+
+test "a deadlock undoes everything" {
+    let db = open(size: 4)
+    fresh(db, "locks", "id int primary key, n int")
+    db.run("insert into locks values (1, 0), (2, 0), (3, 0)")?
+    let results = [(1, 2), (2, 1)].parallel_map(pair => {
+        let (a, b) = pair
+        let r = db.transaction(t => {
+            t.run("update locks set n = n + 1 where id = {a}")?
+            time.sleep(0.4)
+            // The error is passed over on purpose. What follows must not be kept outside of the transaction.
+            t.run("update locks set n = n + 1 where id = {b}") or 0
+            t.run("update locks set n = n + 10 where id = 3")?
+        })
+        stopped(r)
+    })
+    assert(results.count(r => r == "") == 1)
+    assert(results.any(r => r.contains("has undone this transaction")))
+    let all: List<int> = db.query("select n from locks order by id")?
+    assert(all == [1, 1, 10])
+}
+
+test "many tasks at the same time" {
+    let db = open(size: 5)
+    fresh(db, "busy", "n int")
+    let done = (0..200).to_list().parallel_map(i => {
+        let n: int! = db.one("select {i} + sleep(0.002)")
+        db.run("insert into busy values ({i})") or -1
+    })
+    let sum: int = db.one("select sum(n) from busy")?
+    assert(sum == 19900 && done.all(n => n == 1))
+}
+
+test "waiting has an end" {
+    let db = open(size: 1, timeout: 0.5, wait: 0.5)
+    let start = time.clock()
+    let slow = trouble(db.run("select sleep(20), 'kolay-slow'"))
+    assert(slow.contains("0.5 seconds") && time.clock() - start < 5.0)
+    time.sleep(0.3)
+    let running: int = db.one("select count(*) from information_schema.processlist where info like '%kolay-slow%' and id <> connection_id()")?
+    assert(running == 0)
+    let full = db.transaction(t => {
+        let other = trouble(db.run("select 1"))
+        assert(other.contains("all 1 connections were busy"))
+    })
+    assert(stopped(full) == "")
+    db.close()
+    assert(trouble(db.run("select 1")).contains("closed"))
+}
+
+test "a lost connection is replaced" {
+    let db = open(size: 1)
+    let other = open(size: 1)
+    let pid: int = db.one("select connection_id()")?
+    other.script("kill {pid}")?
+    time.sleep(0.2)
+    assert(trouble(db.run("select 1")) != "")
+    let new: int = db.one("select connection_id()")?
+    assert(new != pid)
+}
+
+test "signing in" {
+    let safe = fs.read("{folder()}/ca.pem")?
+    let other = fs.read("{folder()}/other.pem")?
+    let maria = is_maria(open())?
+    let mut users = ["old_native": "native", "nobody": ""]
+    if !maria { users["sha"] = "sha" }
+    for user, password in users {
+        for end in ["", "?ssl-mode=required"] {
+            let db = mysql.open(address(user: user, password: password, host: "localhost", end: end), trust: if end == "" { "" } else { safe })?
+            let me: str = db.one("select current_user()")?
+            assert(me == "{user}@%")
+            db.close()
+        }
+    }
+    if env.os() != "windows" {
+        let file = mysql.open(address(end: "?socket={url.encode("{folder()}/sock")}"))?
+        let one: int = file.one("select 1")?
+        assert(one == 1)
+    }
+    if !maria {
+        // The server forgets the passwords, so it has to see this one again, encrypted with its key.
+        open().run("flush privileges")?
+        let again: int = open().one("select 1")?
+        assert(again == 1)
+        open().run("flush privileges")?
+    }
+    let tls = mysql.open(address(host: "localhost", end: "?ssl-mode=required"), trust: safe)?
+    let secret: (str, str) = tls.one("show session status like 'Ssl_version'")?
+    assert(secret.1.starts_with("TLS"))
+    let only = mysql.open(address(user: "only_tls", password: "tls", host: "localhost"), trust: safe)?
+    let big: str = only.one("select repeat('ü', 3000000)")?
+    assert(big.len() == 3000000)
+    for why in [
+        trouble(mysql.open(address(host: "localhost", end: "?sslmode=require"))),
+        trouble(mysql.open(address(host: "localhost"), trust: other)),
+        trouble(mysql.open(address(host: "127.0.0.2"), trust: safe)),
+    ] { assert(why != "") }
+    assert(trouble(mysql.open(address(host: "localhost"), trust: other)).contains("no safe connection"))
+    assert(trouble(mysql.open(address(user: "only_tls", password: "tls", end: "?ssl-mode=disabled"))) != "")
+}
+
+test "the password stays secret" {
+    let wrong = "secret-wrong-1"
+    for why in [
+        trouble(mysql.open(address(password: wrong))),
+        trouble(mysql.open(address(password: wrong, host: "no-such-host.invalid"))),
+        trouble(mysql.open(address(password: wrong, end: "?what={wrong}"))),
+        trouble(mysql.open("mysql://a:{wrong}/@b:x:y/c")),
+        trouble(mysql.open("postgres://a:{wrong}@b/c")),
+        trouble(mysql.open(address(user: "old_native", password: wrong))),
+    ] { assert(why.starts_with("mysql: ") && !why.contains(wrong)) }
+    assert(mysql.code(trouble(mysql.open(address(password: wrong)))) == 1045)
+    let db = open()
+    assert(!"{db}".contains("p@ss"))
+    db.transaction(t => assert(!"{t}".contains("p@ss")))?
+}
+
+test "steps" {
+    let db = open()
+    db.script("drop table if exists _steps, step_notes, bad")?
+    let first = ["create table step_notes (id int auto_increment primary key, t text)"]
+    assert(db.migrate(first)? == 1 && db.migrate(first)? == 0)
+    let both = [first[0], "alter table step_notes add done bool"]
+    let ran = (0..4).to_list().parallel_map(i => db.migrate(both) or -1)
+    assert(ran.sorted() == [0, 0, 0, 1])
+    assert(trouble(db.migrate(first)).contains("newer version"))
+    assert(trouble(db.migrate(["create table other (id int)", "x"])).contains("was changed"))
+    assert(trouble(db.migrate(["create table bad (id int)", "wrong"], name: "b")).contains("step 2 of 'b' failed"))
+    assert(db.migrate(["create table bad (id int)", "alter table bad add n int"], name: "b")? == 1)
+}

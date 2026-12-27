@@ -1,0 +1,185 @@
+// Between the values of a program and those of the database. Nothing is rounded or cut off here without being asked for.
+import link
+
+/// What a type of the program looks like, as far as a column needs it
+pub struct Want {
+    /// "int", "float", "bool", "str", "bytes", "date", "any", "list", "tuple", "map", "struct", or "other" for enums
+    kind: str
+    /// May it be none?
+    maybe: bool = false
+    /// The items of a list or a tuple, the values of a map
+    inner: List<Want> = []
+    /// The fields of a struct
+    fields: Map<str, Want> = [:]
+}
+
+/// Reads json.schema(T).
+pub fn want(schema: json.Value) -> Want => look(schema, schema.get("$defs").to_map(), 0)
+fn look(v: json.Value, names: Map<str, json.Value>, depth: int) -> Want {
+    if let to = v.get("$ref").to_text() {
+        let name = to.remove_prefix("#/$defs/")
+        if !names.contains(name) { return Want(kind: "other") }
+        let form = names[name].clone()
+        let fields = form.get("properties").to_map()
+        if form.get("type").to_text() != "object" { return Want(kind: "other") }
+        if name == "Date" && fields.contains("nanosecond") && fields.contains("offset") { return Want(kind: "date") }
+        // A column never needs the fields of what is inside it, that is json.
+        if depth > 1 { return Want(kind: "struct") }
+        let mut all: Map<str, Want> = [:]
+        for f, t in fields { all[f] = look(t, names, depth + 1) }
+        return Want(kind: "struct", fields: all)
+    }
+    let any = v.get("anyOf").to_list()
+    if any.len() == 2 && any[1].get("type").to_text() == "null" {
+        let mut w = look(any[0], names, depth)
+        w.maybe = true
+        return w
+    }
+    let kind = v.get("type").to_text() or return Want(kind: if any.is_empty() { "any" } else { "other" })
+    return match kind {
+        "integer" => Want(kind: "int")
+        "number" => Want(kind: "float")
+        "boolean" => Want(kind: "bool")
+        "string" => Want(kind: "str")
+        "object" => Want(kind: "map", inner: [look(v.get("additionalProperties"), names, depth + 1)])
+        _ => {
+            let parts = v.get("prefixItems").to_list()
+            let item = v.get("items")
+            if !parts.is_empty() { Want(kind: "tuple", inner: parts.map(p => look(p, names, depth + 1))) }
+            else if item.get("maximum").to_int() == 255 { Want(kind: "bytes") }
+            else { Want(kind: "list", inner: [look(item, names, depth + 1)]) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- to the database
+
+/// Writes a value, given as json, as its type and its bytes. The server does not tell which type it wants, so the type comes from the program.
+/// 'column' is the kind of the column, or "" where nobody knows it.
+pub fn encode(text: str, column: str) -> (int, List<byte>)! {
+    if text.starts_with("x") { return (252, bytes.from_hex(text.slice(1))?) }
+    if text == "null" { return (6, []) }
+    // Here a text has to stay in its quotes.
+    if column == "json" { return (253, text.to_bytes()) }
+    if text == "true" { return (1, [byte(1)]) }
+    if text == "false" { return (1, [byte(0)]) }
+    let first = text.slice(0, 1)
+    if first == "\"" {
+        let plain: str = json.parse(text)?
+        return (253, plain.to_bytes())
+    }
+    if first == "\{" && is_date(text) { return (253, moment(json.parse(text)?, column)?.to_bytes()) }
+    if first == "[" && ["binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"].contains(column) {
+        let data: List<byte> = json.parse(text) or fail "mysql: only bytes or a text can be stored in a column of the type {column}"
+        return (252, data)
+    }
+    if first == "\{" || first == "[" { return (253, text.to_bytes()) }
+    if text.contains(".") || text.contains("e") { return (5, bytes.from_float(text.to_float()?)) }
+    return (8, bytes.from_int(text.to_int()?, 8))
+}
+fn is_date(text: str) -> bool => text.starts_with("\{\"year\":") && text.contains("\"nanosecond\":") && text.contains("\"offset\":")
+
+/// The clock time in UTC. A column that holds only a day gets the day as it is written.
+fn moment(d: date.Date, column: str) -> str! {
+    if d.year < 1 || d.year > 9999 { fail "mysql: only dates from the year 1 to 9999 can be stored" }
+    let day: fn(date.Date) -> str = x => "{"{x.year}".pad_left(4, "0")}-{"{x.month}".pad_left(2, "0")}-{"{x.day}".pad_left(2, "0")}"
+    if column == "date" { return day(d) }
+    if column == "" && d.offset != 0 && d.hour + d.minute + d.second + d.nanosecond == 0 {
+        fail "mysql: {day(d)} in {d.zone} can mean the day or the moment at which it begins. For a column of the type date write \{d.format(\"%Y-%m-%d\")}, for datetime and timestamp \{d.to_zone(\"UTC\")?}"
+    }
+    let u = d.to_zone("UTC")?
+    return "{day(u)} {"{u.hour}".pad_left(2, "0")}:{"{u.minute}".pad_left(2, "0")}:{"{u.second}".pad_left(2, "0")}.{"{u.nanosecond / 1000}".pad_left(6, "0")}"
+}
+
+// ---------------------------------------------------------------- from the database
+
+/// Writes the rows as json that fits the wanted type.
+pub fn rows(a: link.Answer, w: Want) -> str! {
+    let mut out: List<str> = []
+    match w.kind {
+        "struct" | "map" => {
+            let mut wants: List<Want> = []
+            let mut names: List<str> = []
+            let mut places: List<int> = []
+            for i, c in a.columns {
+                if w.kind == "struct" && !w.fields.contains(c.name) { continue }
+                wants.push(if w.kind == "map" { w.inner[0].clone() } else { w.fields[c.name].clone() })
+                names.push("{json.stringify(c.name)}:")
+                places.push(i)
+            }
+            for row in a.rows {
+                let mut parts: List<str> = []
+                for k, i in places {
+                    let cell = value(row[i], a.columns[i].kind, wants[k], a.columns[i].name)?
+                    // An empty column of a struct counts as missing, so that the default of the field is used.
+                    if cell != "null" || w.kind == "map" { parts.push("{names[k]}{cell}") }
+                }
+                out.push("\{{parts.join(",")}}")
+            }
+        }
+        "tuple" => {
+            if w.inner.len() != a.columns.len() { fail "mysql: the query gives {a.columns.len()} columns, but {w.inner.len()} are expected" }
+            for row in a.rows {
+                let mut parts: List<str> = []
+                for i, cell in row { parts.push(value(cell, a.columns[i].kind, w.inner[i], a.columns[i].name)?) }
+                out.push("[{parts.join(",")}]")
+            }
+        }
+        _ => {
+            if a.columns.len() != 1 { fail "mysql: the query gives {a.columns.len()} columns, but the type holds one value; use a struct or a tuple" }
+            for row in a.rows { out.push(value(row[0], a.columns[0].kind, w, a.columns[0].name)?) }
+        }
+    }
+    return "[{out.join(",")}]"
+}
+
+/// One value as json
+fn value(cell: str?, kind: str, w: Want, name: str) -> str! {
+    let t = cell or return "null"
+    if kind == "json" {
+        // A text inside json is a text. Anything else is given as it is written.
+        return if w.kind == "str" && !t.starts_with("\"") { json.stringify(t) } else { t }
+    }
+    if kind == "bytes" {
+        let data = bytes.from_hex(t)?
+        if w.kind == "bytes" { return json.stringify(data) }
+        // Some functions of MySQL give texts as bytes.
+        if w.kind != "str" && w.kind != "any" { fail "mysql: '{name}' holds bytes, read it as List<byte>" }
+        match data.to_text() {
+            ok(text) => return json.stringify(text)
+            err(_) => fail "mysql: '{name}' holds bytes that are not a text, read it as List<byte>"
+        }
+    }
+    if w.kind == "str" { return json.stringify(t) }
+    if w.kind == "bool" && (kind == "int" || kind == "bit") {
+        if t != "0" && t != "1" { fail "mysql: '{name}' is {t}, which is neither true nor false" }
+        return "{t == "1"}"
+    }
+    if kind == "decimal" {
+        if w.kind == "int" { return whole(t, name)? }
+        if w.kind == "float" { fail "mysql: '{name}' is an exact number (decimal), a float could change it. Read it as str, or write {name} + 0e0 in the query if small differences do not matter" }
+        return json.stringify(t)
+    }
+    if kind == "float" { return if w.kind == "int" { whole(t, name)? } else { t } }
+    if kind == "int" || kind == "bit" {
+        if t.len() > 18 && (t.to_int() or -1) < 0 && !t.starts_with("-") {
+            if w.kind == "any" { return json.stringify(t) }
+            fail "mysql: '{name}' is {t}, which is too large for an int. Read it as str"
+        }
+        return t
+    }
+    if (kind == "date" || kind == "datetime") && w.kind == "date" { return instant(t, name)? }
+    // Lists and structs that were stored in a text column are json there. MariaDB stores all json this way.
+    if kind == "text" && (t.starts_with("\{") || t.starts_with("[")) && ["struct", "map", "list", "tuple", "bytes", "date", "other"].contains(w.kind) { return t }
+    return json.stringify(t)
+}
+/// A number that has to be whole, without its empty decimals
+fn whole(t: str, name: str) -> str! {
+    let (n, rest) = t.split_once(".") or (t, "")
+    if rest.strip("0") != "" || !n.remove_prefix("-").is_digits() { fail "mysql: '{name}' is {t}, which is not a whole number" }
+    return n
+}
+fn instant(t: str, name: str) -> str! {
+    let d = date.parse(t.replace_first(" ", "T"), zone: "UTC") or fail "mysql: '{name}' is {t}, which cannot be read as a date. Read it as str"
+    return json.stringify(d)
+}

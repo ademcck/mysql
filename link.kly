@@ -1,0 +1,554 @@
+// One connection to the server: signing in, sending commands and reading the answers (protocol 4.1).
+import address
+import secrets
+
+/// What a column holds: "int", "bit", "float", "decimal", "text", "bytes", "json", "date", "datetime" or "time"
+pub struct Column { name: str, kind: str }
+pub struct Answer {
+    columns: List<Column> = []
+    /// The values as text, bytes as "48656c6c6f", none is null
+    rows: List<List<str?>> = []
+    /// How many rows a command has found and changed
+    changed: int = 0
+    /// The number that the new row got, or 0
+    id: int = 0
+}
+
+const FLAGS = 0x1 + 0x2 + 0x200 + 0x2000 + 0x8000 + 0x10000 + 0x20000 + 0x40000 + 0x80000
+const WITH_DATABASE = 0x8
+const WITH_TLS = 0x800
+/// The largest piece in which data is sent
+const PIECE = 16777215
+/// The server keeps every prepared query, so there are not more than this for each connection.
+const KNOWN = 200
+
+/// Reads the parts of a message one after the other
+struct Reader {
+    data: List<byte>
+    at: int = 0
+
+    fn int(mut self, size: int) -> int! {
+        let n = bytes.to_int(self.data, self.at, size, signed: size == 8)?
+        self.at += size
+        return n
+    }
+    /// A number that is written in 1, 3, 4 or 9 bytes
+    fn long(mut self) -> int! {
+        let first = self.int(1)?
+        return match first { 252 => self.int(2)?, 253 => self.int(3)?, 254 => self.int(8)?, _ => first }
+    }
+    fn bytes(mut self, size: int) -> List<byte>! {
+        if size < 0 || self.at + size > self.data.len() { fail "mysql: the answer of the server is cut off" }
+        let part = self.data.slice(self.at, self.at + size)
+        self.at += size
+        return part
+    }
+    /// Bytes with their length in front
+    fn part(mut self) -> List<byte>! {
+        let size = self.long()?
+        return self.bytes(size)?
+    }
+    fn text(mut self) -> str! => self.part()?.to_text()?
+    /// Up to the next 0
+    fn word(mut self) -> List<byte>! {
+        let mut end = self.at
+        while end < self.data.len() && self.data[end] != byte(0) { end += 1 }
+        let part = self.data.slice(self.at, end)
+        self.at = end + 1
+        return part
+    }
+    fn rest(mut self) -> List<byte> => self.data.slice(self.at)
+}
+fn put_long(mut out: List<byte>, n: int) {
+    if n < 251 { out.push(byte(n)) } else if n < 65536 {
+        out.push(byte(252))
+        out.extend(bytes.from_int(n, 2))
+    } else if n < 16777216 {
+        out.push(byte(253))
+        out.extend(bytes.from_int(n, 3))
+    } else {
+        out.push(byte(254))
+        out.extend(bytes.from_int(n, 8))
+    }
+}
+
+/// What came back wrong. The code decides what happens next.
+struct Trouble { text: str = "", code: int = 0 }
+struct Field { name: str, kind: int, plain: bool, unsigned: bool }
+
+pub struct Link {
+    c: net.Connection
+    at: address.Address
+    /// Needed to stop a command that takes too long
+    pid: int = 0
+    /// The number of the next piece
+    turn: int = 0
+    /// Is a transaction open?
+    open: bool = false
+    /// The server has undone the transaction on its own, so nothing else may run in it.
+    undone: bool = false
+    /// Nothing can be sent any more
+    dead: bool = false
+    /// The numbers of the queries that were prepared before
+    known: Map<str, int> = [:]
+    used: float = 0.0
+    trouble: Trouble = Trouble()
+
+    fn receive(mut self) -> List<byte>! {
+        let mut whole: List<byte> = []
+        while true {
+            let head = self.c.read_exact(4) or { return self.lost() }
+            let size = bytes.to_int(head, 0, 3)?
+            self.turn = (int(head[3]) + 1) % 256
+            let mut data: List<byte> = []
+            if size > 0 { data = self.c.read_exact(size) or { return self.lost() } }
+            if whole.is_empty() && size < PIECE { return data }
+            whole.extend(data)
+            if size < PIECE { return whole }
+        }
+        return whole
+    }
+    fn lost(mut self) -> List<byte>! {
+        self.dead = true
+        self.c.close()
+        fail "mysql: the connection was lost"
+    }
+    fn send(mut self, data: List<byte>) -> void! {
+        let mut out: List<byte> = []
+        let mut at = 0
+        while true {
+            let part = data.slice(at, math.min(at + PIECE, data.len()))
+            out.extend(bytes.from_int(part.len(), 3))
+            out.push(byte(self.turn))
+            out.extend(part)
+            self.turn = (self.turn + 1) % 256
+            at += part.len()
+            if part.len() < PIECE { break }
+        }
+        match self.c.send_bytes(out) {
+            ok(_) => {}
+            err(e) => {
+                self.dead = true
+                fail "mysql: the connection was lost"
+            }
+        }
+    }
+    fn command(mut self, kind: int, data: List<byte>) -> void! {
+        self.turn = 0
+        let mut out = [byte(kind)]
+        out.extend(data)
+        self.send(out)?
+    }
+    /// Reads the error in this message.
+    fn wrong(mut self, data: List<byte>) -> void! {
+        let mut r = Reader(data: data.clone(), at: 1)
+        let code = r.int(2)?
+        // "#42S02" in front is an older kind of code.
+        if r.at < data.len() && data[r.at] == byte(35) { r.at += 6 }
+        let text = r.rest().to_text() or "the server reported an error"
+        self.trouble = Trouble(text: text, code: code)
+        // After a deadlock the whole transaction is gone, and MySQL would keep whatever is sent next.
+        if self.open && (code == 1213 || code == 1205 || code == 1614) { self.undone = true }
+        // Shutting down, waited too long, ended by somebody
+        if [1053, 1927, 3169, 4031].contains(code) { self.dead = true }
+        fail "mysql: {text} ({code})"
+    }
+    fn state(mut self, flags: int) => self.open = flags.bit_and(1) == 1
+
+    /// The message at the end of a command that gives no rows. True if more answers follow.
+    fn done(mut self, data: List<byte>, mut a: Answer) -> bool! {
+        let mut r = Reader(data: data.clone(), at: 1)
+        let changed = r.long()?
+        let id = r.long()?
+        let flags = r.int(2)?
+        a.changed = changed
+        if id != 0 { a.id = id }
+        self.state(flags)
+        return flags.bit_and(8) == 8
+    }
+    fn field(mut self) -> Field! {
+        let mut r = Reader(data: self.receive()?)
+        for i in 0..4 { r.part()? }
+        let name = r.text()?
+        r.part()?
+        r.at += 1
+        let letters = r.int(2)?
+        r.at += 4
+        let kind = r.int(1)?
+        let flags = r.int(2)?
+        return Field(name: name, kind: kind, plain: letters == 63, unsigned: flags.bit_and(32) == 32)
+    }
+    fn end(mut self) -> void! {
+        // The mark between the columns and the rows
+        self.receive()?
+    }
+
+    /// Reads the answers to a command. Only the first rows are kept, a procedure can give several.
+    fn answers(mut self, steps: bool) -> Answer! {
+        let mut out = Answer()
+        let mut full = false
+        while true {
+            let data = self.receive()?
+            if data.is_empty() { fail "mysql: the answer of the server is cut off" }
+            let first = int(data[0])
+            if first == 255 { self.wrong(data)? }
+            if first == 251 {
+                // The server asks for a file of this computer. It never gets one.
+                self.send([])?
+                self.receive()?
+                fail "mysql: 'load data local' cannot be used from here"
+            }
+            let mut more = false
+            if first == 0 { more = self.done(data, mut out)? } else {
+                let mut r = Reader(data: data)
+                let count = r.long()?
+                let mut fields: List<Field> = []
+                for i in 0..count { fields.push(self.field()?) }
+                self.end()?
+                if !full { out.columns = fields.map(f => Column(name: f.name, kind: sort(f))) }
+                while true {
+                    let row = self.receive()?
+                    if row[0] == byte(255) { self.wrong(row)? }
+                    if row[0] == byte(254) && row.len() < 9 {
+                        let flags = bytes.to_int(row, 3, 2)?
+                        self.state(flags)
+                        more = flags.bit_and(8) == 8
+                        break
+                    }
+                    if !full && steps { out.rows.push(values(row, fields)?) }
+                }
+                full = true
+            }
+            if !more { break }
+        }
+        self.used = time.clock()
+        return out
+    }
+    /// Reads with a limit of time. After it the server is told to stop.
+    fn wait(mut self, steps: bool, late: float) -> Answer! {
+        self.c.timeout(late)
+        let started = time.clock()
+        self.trouble = Trouble()
+        match self.answers(steps) {
+            ok(a) => return a.clone()
+            err(e) => {
+                if self.dead && late > 0.0 && self.trouble.code == 0 && time.clock() - started >= late * 0.99 {
+                    stop_query(self.at, self.pid) or {}
+                    fail "mysql: there was no answer after {late} seconds, so the command was stopped. mysql.open(..., timeout: ...) changes how long to wait"
+                }
+                // An answer that was not understood leaves the rest unread.
+                if self.trouble.code == 0 { self.close() }
+                fail "{e}"
+            }
+        }
+    }
+
+    /// Runs one command. The values are sent beside it, each as its type and its bytes.
+    fn ask(mut self, sql: str, given: List<(int, List<byte>)>, late: float) -> Answer! {
+        self.fit()?
+        let id = if self.known.contains(sql) { self.known[sql] } else {
+            if self.known.len() >= KNOWN {
+                for old in self.known.values() { self.command(0x19, bytes.from_int(old, 4))? }
+                self.known.clear()
+            }
+            self.trouble = Trouble()
+            match self.prepare(sql, given.len(), late) {
+                ok(id) => id
+                err(e) => {
+                    // A few commands, such as 'lock tables', cannot be prepared.
+                    if self.trouble.code == 1295 && given.is_empty() { return self.script(sql, late)? }
+                    if self.trouble.code == 0 && !self.dead { self.close() }
+                    fail "{e}"
+                }
+            }
+        }
+        let mut out = bytes.from_int(id, 4)
+        out.push(byte(0))
+        out.extend(bytes.from_int(1, 4))
+        if !given.is_empty() {
+            let mut empty: List<int> = (0..(given.len() + 7) / 8).map(i => 0)
+            let mut kinds: List<byte> = []
+            let mut data: List<byte> = []
+            for i, g in given {
+                kinds.push(byte(g.0))
+                kinds.push(byte(0))
+                match g.0 {
+                    6 => empty[i / 8] += 1.shift_left(i % 8)
+                    1 | 5 | 8 => data.extend(g.1)
+                    _ => {
+                        put_long(mut data, g.1.len())
+                        data.extend(g.1)
+                    }
+                }
+            }
+            out.extend(empty.map(n => byte(n)))
+            out.push(byte(1))
+            out.extend(kinds)
+            out.extend(data)
+        }
+        self.command(0x17, out)?
+        return self.wait(true, late)?
+    }
+    fn prepare(mut self, sql: str, count: int, late: float) -> int! {
+        self.command(0x16, sql.to_bytes())?
+        self.c.timeout(late)
+        let data = self.receive()?
+        if data[0] == byte(255) { self.wrong(data)? }
+        let mut r = Reader(data: data, at: 1)
+        let id = r.int(4)?
+        let columns = r.int(2)?
+        let wanted = r.int(2)?
+        for n in [wanted, columns] {
+            if n > 0 {
+                for i in 0..n { self.receive()? }
+                self.end()?
+            }
+        }
+        if wanted != count {
+            self.command(0x19, bytes.from_int(id, 4))?
+            self.trouble = Trouble(text: "values", code: -1)
+            fail "mysql: the query has {count} values in \{}, but the database sees {wanted}. A value cannot be inside quotes, and ? cannot be written by hand"
+        }
+        self.known[sql] = id
+        return id
+    }
+    /// Several commands separated by ';', without values
+    fn script(mut self, sql: str, late: float = 0.0) -> Answer! {
+        self.fit()?
+        self.command(0x03, sql.to_bytes())?
+        return self.wait(false, late)?
+    }
+    fn fit(self) -> void! {
+        if self.dead { fail "mysql: the connection was lost" }
+        if self.undone { fail "mysql: the database has undone this transaction, so nothing else can run in it. Start it again" }
+    }
+    /// Is somebody still there?
+    fn is_alive(mut self) -> bool {
+        if self.dead { return false }
+        self.c.timeout(5.0)
+        self.command(0x0e, []) or { return false }
+        let data = self.receive() or { return false }
+        return !data.is_empty() && data[0] == byte(0)
+    }
+    fn close(mut self) {
+        if !self.dead { self.command(0x01, []) or {} }
+        self.dead = true
+        self.c.close()
+    }
+}
+
+/// What the numbers of the types mean
+fn sort(f: Field) -> str => match f.kind {
+    1 | 2 | 3 | 8 | 9 | 13 => "int"
+    16 => "bit"
+    4 | 5 => "float"
+    0 | 246 => "decimal"
+    7 | 12 => "datetime"
+    10 | 14 => "date"
+    11 => "time"
+    245 => "json"
+    247 | 248 => "text"
+    _ => if f.plain { "bytes" } else { "text" }
+}
+/// The values of a row
+fn values(data: List<byte>, fields: List<Field>) -> List<str?>! {
+    let mut r = Reader(data: data.clone(), at: 1 + (fields.len() + 9) / 8)
+    let mut out: List<str?> = []
+    for i, f in fields {
+        let flags = int(data[1 + (i + 2) / 8])
+        if flags.shift_right((i + 2) % 8).bit_and(1) == 1 {
+            out.push(none)
+            continue
+        }
+        out.push(match f.kind {
+            1 => whole(r.bytes(1)?, f.unsigned)?
+            2 | 13 => whole(r.bytes(2)?, f.unsigned)?
+            3 | 9 => whole(r.bytes(4)?, f.unsigned)?
+            8 => whole(r.bytes(8)?, f.unsigned)?
+            4 => short(bytes.to_float(r.bytes(4)?, 0, 4)?)
+            5 => json.stringify(bytes.to_float(r.bytes(8)?)?)
+            7 | 10 | 12 | 14 => moment(r.part()?, f.kind == 10 || f.kind == 14)?
+            11 => clock(r.part()?)?
+            16 => {
+                let bits = r.part()?
+                whole(bits.reversed(), true)?
+            }
+            _ => if sort(f) == "bytes" { r.part()?.to_hex() } else { r.text()? }
+        })
+    }
+    return out
+}
+fn whole(data: List<byte>, unsigned: bool) -> str! {
+    let n = bytes.to_int(data, 0, data.len(), signed: !unsigned || data.len() == 8)?
+    if n >= 0 || !unsigned { return "{n}" }
+    // The numbers that are too large for an int, in two steps
+    let (high, low) = (bytes.to_int(data, 4, 4)?, bytes.to_int(data, 0, 4)?)
+    let rest = (high % 1000000000) * 4294967296 + low
+    return "{high / 1000000000 * 4294967296 + rest / 1000000000}{"{rest % 1000000000}".pad_left(9, "0")}"
+}
+/// A number with the precision of 4 bytes: 0.1 and not 0.10000000149
+fn short(x: float) -> str {
+    let same = bytes.from_float(x, 4)
+    for digits in 6..10 {
+        let text = rounded(x, digits)
+        if let y = near(text) && bytes.from_float(y, 4) == same { return json.stringify(y) }
+    }
+    return json.stringify(x)
+}
+fn near(text: str) -> float? => match text.to_float() { ok(x) => x, err(_) => none }
+fn rounded(x: float, digits: int) -> str {
+    if x == 0.0 || x.is_nan() { return "{x}" }
+    let mut y = x.abs()
+    let mut power = 0
+    while y >= 10.0 {
+        y /= 10.0
+        power += 1
+    }
+    while y < 1.0 {
+        y *= 10.0
+        power -= 1
+    }
+    return "{if x < 0.0 { "-" } else { "" }}{y.format(digits - 1)}e{power}"
+}
+fn pad(n: int, size: int = 2) -> str => "{n}".pad_left(size, "0")
+fn moment(data: List<byte>, day: bool) -> str! {
+    let mut r = Reader(data: data.clone())
+    let size = r.data.len()
+    let date = if size < 4 { "0000-00-00" } else { "{pad(r.int(2)?, size: 4)}-{pad(r.int(1)?)}-{pad(r.int(1)?)}" }
+    if day { return date }
+    let time = if size < 7 { "00:00:00" } else { "{pad(r.int(1)?)}:{pad(r.int(1)?)}:{pad(r.int(1)?)}" }
+    let part = if size < 11 { "" } else { ".{pad(r.int(4)?, size: 6)}" }
+    return "{date} {time}{part}"
+}
+fn clock(data: List<byte>) -> str! {
+    let mut r = Reader(data: data.clone())
+    if r.data.len() < 8 { return "00:00:00" }
+    let sign = if r.int(1)? == 1 { "-" } else { "" }
+    let hours = r.int(4)? * 24 + r.int(1)?
+    let text = "{sign}{pad(hours)}:{pad(r.int(1)?)}:{pad(r.int(1)?)}"
+    return if r.data.len() < 12 { text } else { "{text}.{pad(r.int(4)?, size: 6)}" }
+}
+
+/// Ends a command from outside, over a second connection.
+fn stop_query(at: address.Address, pid: int) -> void! {
+    let mut l = open(at, 5.0)?
+    l.script("kill {pid}", 5.0)?
+    l.close()
+}
+
+pub fn open(at: address.Address, wait: float) -> Link! {
+    let c = if at.file != "" { net.connect_file(at.file) or fail "mysql: no server answers at {at.file}" } else {
+        match net.connect(at.host, at.port, timeout: wait) {
+            ok(c) => c
+            err(e) => fail "mysql: {e}"
+        }
+    }
+    c.timeout(wait)
+    let mut l = Link(c: c, at: at.clone())
+    let hello = l.receive() or fail "mysql: {at.host}:{at.port} did not answer. Is it a MySQL server?"
+    if hello.is_empty() { fail "mysql: {at.host}:{at.port} did not answer. Is it a MySQL server?" }
+    if hello[0] == byte(255) { l.wrong(hello)? }
+    if hello[0] != byte(10) { fail "mysql: {at.host}:{at.port} is not a MySQL server, or a very old one" }
+    let mut r = Reader(data: hello, at: 1)
+    r.word()?
+    l.pid = r.int(4)?
+    let mut nonce = r.bytes(8)?
+    r.at += 1
+    let low = r.int(2)?
+    r.at += 3
+    let offers = low + r.int(2)? * 65536
+    r.at += 11
+    nonce.extend(r.bytes(12)?)
+    r.at += 1
+    let way = r.word()?.to_text()?
+
+    let flags = FLAGS + (if at.database == "" { 0 } else { WITH_DATABASE }) + (if at.tls { WITH_TLS } else { 0 })
+    let mut head = bytes.from_int(flags, 4)
+    head.extend(bytes.from_int(1073741824, 4))
+    // utf8mb4
+    head.push(byte(45))
+    for i in 0..23 { head.push(byte(0)) }
+    if at.tls {
+        if offers.bit_and(WITH_TLS) == 0 { fail "mysql: {at.host} does not offer an encrypted connection. If nobody else can read along, such as inside your own network, add ?ssl-mode=disabled to the address" }
+        l.send(head)?
+        match c.encrypt(at.host, trust: at.trust) {
+            ok(_) => {}
+            err(e) => fail "mysql: no safe connection: {e}. If the server has a certificate of its own, give it with trust: fs.read(\"ca.pem\")?"
+        }
+    }
+    let first = if way == "mysql_native_password" { way } else { "caching_sha2_password" }
+    head.extend(at.user.to_bytes())
+    head.push(byte(0))
+    let proof = if first == way { proof(at, way, nonce)? } else { [] }
+    head.push(byte(proof.len()))
+    head.extend(proof)
+    if at.database != "" {
+        head.extend(at.database.to_bytes())
+        head.push(byte(0))
+    }
+    head.extend(first.to_bytes())
+    head.push(byte(0))
+    l.send(head)?
+    sign_in(mut l, first, nonce)?
+    // UTC, and nothing is cut off or changed to make it fit.
+    l.script("set names utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')", wait)?
+    l.c.timeout(0.0)
+    return l
+}
+/// The first answer for a way of signing in
+fn proof(at: address.Address, way: str, nonce: List<byte>) -> List<byte>! {
+    let password = at.password
+    return match way {
+        "mysql_native_password" => secrets.native(password(), nonce)
+        "caching_sha2_password" => secrets.quick(password(), nonce)
+        "sha256_password" if password() == "" => [byte(0)]
+        "sha256_password" | "mysql_clear_password" if at.is_safe() => "{password()}\0".to_bytes()
+        "mysql_clear_password" => fail "mysql: the server wants the password as plain text over a connection that is not encrypted"
+        // Asks for the key of the server.
+        "sha256_password" => [byte(1)]
+        _ => fail "mysql: the server wants a way of signing in that is not known here ({way})"
+    }
+}
+/// Follows the server through the sign-in, until it is ready.
+fn sign_in(mut l: Link, start: str, given: List<byte>) -> void! {
+    let password = l.at.password
+    let mut way = start
+    let mut nonce = given.clone()
+    for i in 0..8 {
+        let data = l.receive()?
+        if data.is_empty() { break }
+        match int(data[0]) {
+            0 => {
+                l.used = time.clock()
+                return
+            }
+            255 => l.wrong(data)?
+            254 => {
+                // Another way is wanted for this user.
+                if data.len() == 1 { fail "mysql: the server wants a way of signing in that is too old to be safe" }
+                let mut r = Reader(data: data, at: 1)
+                way = r.word()?.to_text()?
+                nonce = r.rest().take(20)
+                if nonce.len() < 20 && way != "mysql_clear_password" { fail "mysql: signing in failed, the server did not follow the rules" }
+                l.send(proof(l.at, way, nonce)?)?
+            }
+            1 => {
+                if data.len() == 2 && data[1] == byte(3) { continue }
+                if data.len() == 2 && data[1] == byte(4) {
+                    // The server does not remember this password yet and wants to see it.
+                    if l.at.is_safe() { l.send("{password()}\0".to_bytes())? } else { l.send([byte(2)])? }
+                    continue
+                }
+                // The key of the server came, which nobody has checked. So it is only used where nobody can be in between.
+                if !l.at.is_near() { fail "mysql: signing in needs an encrypted connection" }
+                let pem = data.slice(1).to_text() or fail "mysql: the key of the server cannot be read"
+                match secrets.sealed(password(), nonce, pem) {
+                    ok(sealed) => l.send(sealed)?
+                    err(e) => fail "mysql: {e}"
+                }
+            }
+            _ => fail "mysql: signing in failed, the server did not follow the rules"
+        }
+    }
+    fail "mysql: signing in failed, the server did not follow the rules"
+}
